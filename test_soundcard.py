@@ -1,13 +1,19 @@
-import numpy as np
+"""Meeting audio helper. Run this file to check that it can be captured."""
 import soundcard as sc
 
-speaker = sc.default_speaker()
-print("Default output:", speaker.name)
+from check_mic import SAMPLE_RATE, peak_level
 
-loop = sc.get_microphone(id=str(speaker.name), include_loopback=True)
-print("Play a YouTube video with speech now. Recording 5 seconds...")
 
-with loop.recorder(samplerate=16000, channels=1) as rec:
-    data = rec.record(numframes=16000 * 5)
+def get_meeting_audio():
+    """Whatever is playing in your headphones or speakers."""
+    speaker = sc.default_speaker()
+    return sc.get_microphone(id=str(speaker.id), include_loopback=True)
 
-print("Peak level:", round(float(np.abs(data).max()), 4))
+
+if __name__ == "__main__":
+    print("Default output:", sc.default_speaker().name)
+    print("Play a video with speech now. Recording 5 seconds...")
+    with get_meeting_audio().recorder(samplerate=SAMPLE_RATE) as rec:
+        audio = rec.record(numframes=5 * SAMPLE_RATE)
+
+    print("Peak level:", round(peak_level(audio), 4))
