@@ -1,26 +1,32 @@
-import numpy as np
-import sounddevice as sd
+"""Speech-to-text helpers. Run this file to test transcription with your mic."""
 from faster_whisper import WhisperModel
 
-SAMPLE_RATE = 16000
-SECONDS = 8
-DEVICE = 1   # try None first, then 2 or 15 (Microphone Array) if still poor
+from check_mic import SAMPLE_RATE, get_mic, peak_level
 
-print("Loading Whisper model...")
-model = WhisperModel("base", device="cpu", compute_type="int8")
+MODEL_SIZE = "small"   # "base" is faster, "small" is more accurate
+LANGUAGE = "en"
 
-print(f"Speak now for {SECONDS} seconds...")
-audio = sd.rec(int(SECONDS * SAMPLE_RATE), samplerate=SAMPLE_RATE,
-               channels=1, dtype="float32", device=DEVICE)
-sd.wait()
-audio = audio.flatten()
 
-peak = float(np.abs(audio).max())
-print("Peak level before boost:", round(peak, 4))
+def load_model():
+    return WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
 
-# Normalize only if there's real signal (don't amplify pure noise)
-if peak > 0.01:
-    audio = audio / peak * 0.9
+
+def transcribe(model, audio):
+    """Turn a mono recording into text."""
+    audio = audio / max(peak_level(audio), 0.1) * 0.9   # boost quiet speech
+    segments, _ = model.transcribe(audio, language=LANGUAGE, vad_filter=True,
+                                   condition_on_previous_text=False)
+    return " ".join(s.text.strip() for s in segments).strip()
+
+
+if __name__ == "__main__":
+    print("Loading model...")
+    model = load_model()
+    print("Speak for 8 seconds...")
+    with get_mic().recorder(samplerate=SAMPLE_RATE) as rec:
+        recording = rec.record(numframes=8 * SAMPLE_RATE)
+
+    print("Transcript:", transcribe(model, recording.mean(axis=1)))
 
 print("Transcribing...")
 segments, info = model.transcribe(audio, language="en", vad_filter=True)
