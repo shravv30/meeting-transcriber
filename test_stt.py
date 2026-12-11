@@ -27,10 +27,3 @@ if __name__ == "__main__":
         recording = rec.record(numframes=8 * SAMPLE_RATE)
 
     print("Transcript:", transcribe(model, recording.mean(axis=1)))
-
-print("Transcribing...")
-segments, info = model.transcribe(audio, language="en", vad_filter=True)
-
-print("\n--- Transcript ---")
-for seg in segments:
-    print(seg.text.strip())
