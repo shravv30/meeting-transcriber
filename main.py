@@ -1,139 +1,126 @@
+"""Meeting overlay: live transcript and important points.
+
+Install:  pip install numpy soundcard faster-whisper PySide6
+Run:      python main.py
+"""
+import re
 import sys
 import queue
 import threading
+
 import numpy as np
-import sounddevice as sd
-import soundcard as sc
-from faster_whisper import WhisperModel
 from PySide6.QtCore import Qt, QObject, Signal
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTextEdit, QFrame
 )
 
-SAMPLE_RATE = 16000
-MIC_DEVICE = 2             # headset mic (check with list_devices.py)
-MIC_GAIN = 1.0
-LOOPBACK_GAIN = 1.0        # meeting/video audio
-BLOCK_SECONDS = 0.5
-SILENCE_LEVEL = 0.01
-PAUSE_BLOCKS = 2           # 2 quiet blocks (~1 s) = end of a phrase
-MAX_PHRASE_SECONDS = 20
-MIN_PHRASE_SECONDS = 0.7
+from check_mic import SAMPLE_RATE, get_mic, peak_level
+from test_soundcard import get_meeting_audio
+from test_stt import load_model, transcribe
+
+BLOCK_SECONDS = 0.25
+SILENCE_LEVEL = 0.01       # raise to 0.02 in a noisy room
+PAUSE_SECONDS = 0.8        # this much quiet = end of a sentence
+MAX_PHRASE_SECONDS = 15
+
+# A sentence containing one of these is shown under "Important points"
+IMPORTANT = re.compile(
+    r"\b(important|remember|deadline|due|submit|decided|agreed|action item|"
+    r"i will|i'll|we will|we'll|need to|needs to|have to|has to|make sure|"
+    r"don't forget|follow up|schedule|meeting on|meeting at|tomorrow|"
+    r"next week|next month|monday|tuesday|wednesday|thursday|friday|"
+    r"saturday|sunday)\b", re.IGNORECASE)
 
 
-def resample(x, target_len):
-    if len(x) == target_len:
-        return x
-    return np.interp(np.linspace(0, len(x) - 1, target_len),
-                     np.arange(len(x)), x).astype("float32")
+def important_points(text):
+    sentences = re.split(r"(?<=[.?!])\s+", text)
+    return [s for s in sentences if IMPORTANT.search(s)]
 
 
 class Worker(QObject):
-    text_ready = Signal(str)
+    text_ready = Signal(str, str)   # speaker, text
     status = Signal(str)
+    finished = Signal()
 
     def __init__(self):
         super().__init__()
-        self.audio_q = queue.Queue()
-        self.mic_q = queue.Queue()
-        self.loop_q = queue.Queue()
-        self.running = False
         self.model = None
+        self.stop_event = threading.Event()
 
     def start(self):
-        self.running = True
-        self.audio_q = queue.Queue()
-        self.mic_q = queue.Queue()
-        self.loop_q = queue.Queue()
-        threading.Thread(target=self._record_mic, daemon=True).start()
-        threading.Thread(target=self._record_loopback, daemon=True).start()
-        threading.Thread(target=self._mixer, daemon=True).start()
-        threading.Thread(target=self._transcribe, daemon=True).start()
+        self.stop_event = threading.Event()
+        phrases = queue.Queue()
+        for speaker, get_device in [("Me", get_mic), ("Others", get_meeting_audio)]:
+            threading.Thread(target=self._record, daemon=True,
+                             args=(speaker, get_device, phrases, self.stop_event)).start()
+        threading.Thread(target=self._transcribe, daemon=True, args=(phrases,)).start()
 
     def stop(self):
-        self.running = False
+        self.stop_event.set()
 
-    def _record_mic(self):
-        rate = int(sd.query_devices(MIC_DEVICE)["default_samplerate"])
-        try:
-            with sd.InputStream(samplerate=rate, channels=1, dtype="float32",
-                                device=MIC_DEVICE) as s:
-                while self.running:
-                    data, _ = s.read(int(BLOCK_SECONDS * rate))
-                    self.mic_q.put(data.flatten())
-        except Exception as e:
-            self.status.emit(f"Mic error: {e}")
-        self.mic_q.put(None)
+    def _record(self, speaker, get_device, phrases, stop_event):
+        """Record one source and cut it into sentences at the pauses."""
+        com = None
+        if sys.platform == "win32":
+            import ctypes
+            com = ctypes.windll.ole32      # Windows needs this in each thread
+            com.CoInitializeEx(None, 0)
 
-    def _record_loopback(self):
+        phrase, previous, quiet = [], None, 0.0
         try:
-            speaker = sc.default_speaker()
-            loop = sc.get_microphone(id=str(speaker.name), include_loopback=True)
-            with loop.recorder(samplerate=SAMPLE_RATE, channels=1) as rec:
-                while self.running:
+            with get_device().recorder(samplerate=SAMPLE_RATE) as rec:
+                while not stop_event.is_set():
                     data = rec.record(numframes=int(BLOCK_SECONDS * SAMPLE_RATE))
-                    self.loop_q.put(data.flatten().astype("float32"))
+                    if data.ndim > 1:
+                        data = data.mean(axis=1)
+                    data = data.astype("float32")
+
+                    if peak_level(data) > SILENCE_LEVEL:
+                        if not phrase and previous is not None:
+                            phrase.append(previous)   # keeps the first word
+                        phrase.append(data)
+                        quiet = 0.0
+                    elif phrase:
+                        phrase.append(data)
+                        quiet += BLOCK_SECONDS
+                    previous = data
+
+                    too_long = len(phrase) * BLOCK_SECONDS >= MAX_PHRASE_SECONDS
+                    if phrase and (quiet >= PAUSE_SECONDS or too_long):
+                        phrases.put((speaker, np.concatenate(phrase)))
+                        phrase, quiet = [], 0.0
+            if phrase:
+                phrases.put((speaker, np.concatenate(phrase)))
         except Exception as e:
-            self.status.emit(f"Loopback error: {e}")
-        self.loop_q.put(None)
+            self.text_ready.emit("Error", f"{speaker} audio: {e}")
+        finally:
+            phrases.put(None)             # tells the transcriber we are done
+            if com:
+                com.CoUninitialize()
 
-    def _mixer(self):
-        out_len = int(BLOCK_SECONDS * SAMPLE_RATE)
-        count = 0
-        while True:
-            mic = self.mic_q.get()
-            loop = self.loop_q.get()
-            if mic is None or loop is None:
-                break
-            mic = resample(mic, out_len)
-            loop = resample(loop, out_len)
-            count += 1
-            if count % 4 == 0:
-                print(f"levels: mic={np.abs(mic).max():.3f}  "
-                      f"meeting={np.abs(loop).max():.3f}")
-            mix = mic * MIC_GAIN + loop * LOOPBACK_GAIN
-            self.audio_q.put(np.clip(mix, -1.0, 1.0))
-        self.audio_q.put(None)
+    def _transcribe(self, phrases):
+        try:
+            if self.model is None:
+                self.status.emit("Loading model...")
+                self.model = load_model()
+            if not self.stop_event.is_set():
+                self.status.emit("Recording")
 
-    def _transcribe(self):
-        if self.model is None:
-            self.status.emit("Loading model...")
-            self.model = WhisperModel("base", device="cpu", compute_type="int8")
-        self.status.emit("Recording")
-
-        phrase, quiet = [], 0
-        while True:
-            chunk = self.audio_q.get()
-            if chunk is None:
-                self._flush(phrase)
-                break
-
-            loud = float(np.abs(chunk).max()) > SILENCE_LEVEL
-            if loud:
-                phrase.append(chunk)
-                quiet = 0
-            elif phrase:
-                phrase.append(chunk)
-                quiet += 1
-
-            seconds = len(phrase) * BLOCK_SECONDS
-            if phrase and (quiet >= PAUSE_BLOCKS or seconds >= MAX_PHRASE_SECONDS):
-                self._flush(phrase)
-                phrase, quiet = [], 0
-        self.status.emit("Idle")
-
-    def _flush(self, phrase):
-        if not phrase or len(phrase) * BLOCK_SECONDS < MIN_PHRASE_SECONDS:
-            return
-        audio = np.concatenate(phrase)
-        peak = float(np.abs(audio).max())
-        if peak > 0.01:
-            audio = audio / peak * 0.9
-        segments, _ = self.model.transcribe(audio, language="en", vad_filter=True)
-        text = " ".join(s.text.strip() for s in segments).strip()
-        if text:
-            self.text_ready.emit(text)
+            finished_sources = 0
+            while finished_sources < 2:
+                item = phrases.get()
+                if item is None:
+                    finished_sources += 1
+                    continue
+                speaker, audio = item
+                text = transcribe(self.model, audio)
+                if text:
+                    self.text_ready.emit(speaker, text)
+        except Exception as e:
+            self.stop_event.set()
+            self.text_ready.emit("Error", str(e))
+        self.finished.emit()
 
 
 class Overlay(QWidget):
@@ -151,6 +138,7 @@ class Overlay(QWidget):
         self.worker = Worker()
         self.worker.text_ready.connect(self.add_text)
         self.worker.status.connect(self.set_status)
+        self.worker.finished.connect(self.on_finished)
 
         self._build_ui()
 
@@ -182,6 +170,7 @@ class Overlay(QWidget):
                 font-weight: bold;
             }
             QPushButton:hover { background-color: #2563eb; }
+            QPushButton:disabled { background-color: #4b5563; }
             #closeBtn {
                 background-color: transparent;
                 color: #999;
@@ -212,10 +201,10 @@ class Overlay(QWidget):
         self.transcript.setPlaceholderText("Transcript will appear here...")
         layout.addWidget(self.transcript, stretch=2)
 
-        layout.addWidget(QLabel("Action items"))
+        layout.addWidget(QLabel("Important points"))
         self.actions = QTextEdit()
         self.actions.setReadOnly(True)
-        self.actions.setPlaceholderText("Detected tasks will appear here...")
+        self.actions.setPlaceholderText("Key points will appear here...")
         layout.addWidget(self.actions, stretch=1)
 
         self.record_btn = QPushButton("Start recording")
@@ -225,19 +214,36 @@ class Overlay(QWidget):
     def toggle_recording(self):
         self.recording = not self.recording
         if self.recording:
+            self.transcript.clear()
+            self.actions.clear()
             self.record_btn.setText("Stop recording")
             self.worker.start()
         else:
-            self.record_btn.setText("Start recording")
+            self.record_btn.setText("Finishing...")
+            self.record_btn.setEnabled(False)
             self.worker.stop()
+
+    def on_finished(self):
+        self.recording = False
+        self.record_btn.setText("Start recording")
+        self.record_btn.setEnabled(True)
+        self.set_status("Idle")
 
     def set_status(self, text):
         color = "#ef4444" if text == "Recording" else "#9ca3af"
         self.status.setText(f"● {text}")
         self.status.setStyleSheet(f"color: {color}; font-weight: bold;")
 
-    def add_text(self, text):
-        self.transcript.append(text)
+    def add_text(self, speaker, text):
+        self.transcript.append(f"{speaker}: {text}")
+        if speaker != "Error":
+            for point in important_points(text):
+                self.actions.append(f"• {speaker}: {point}")
+
+    def closeEvent(self, event):
+        self.worker.stop()
+        event.accept()
+        QApplication.quit()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
