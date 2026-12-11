@@ -1,5 +1,14 @@
-import sounddevice as sd
+"""Lists your microphones and speakers."""
+import soundcard as sc
 
-for i, d in enumerate(sd.query_devices()):
-    if d["max_input_channels"] > 0:
-        print(i, d["name"], "|", sd.query_hostapis(d["hostapi"])["name"])
+if __name__ == "__main__":
+    print("Microphones:")
+    for mic in sc.all_microphones():
+        print("  ", mic.name)
+
+    print("\nSpeakers:")
+    for speaker in sc.all_speakers():
+        print("  ", speaker.name)
+
+    print("\nDefault mic:    ", sc.default_microphone().name)
+    print("Default speaker:", sc.default_speaker().name)
