@@ -3,8 +3,10 @@ from faster_whisper import WhisperModel
 
 from check_mic import SAMPLE_RATE, get_mic, peak_level
 
-MODEL_SIZE = "small"   # "base" is faster, "small" is more accurate
+MODEL_SIZE = "small.en"   # English only. "medium.en" is more accurate but slower
 LANGUAGE = "en"
+# Add names and words used in your meetings, so they are spelled correctly
+HINT = "This is a work meeting about projects, tasks and deadlines."
 
 
 def load_model():
@@ -15,8 +17,12 @@ def transcribe(model, audio):
     """Turn a mono recording into text."""
     audio = audio / max(peak_level(audio), 0.1) * 0.9   # boost quiet speech
     segments, _ = model.transcribe(audio, language=LANGUAGE, vad_filter=True,
+                                   beam_size=5, initial_prompt=HINT,
                                    condition_on_previous_text=False)
-    return " ".join(s.text.strip() for s in segments).strip()
+    # Skip parts the model thinks are noise or is very unsure about
+    good = [s.text.strip() for s in segments
+            if s.no_speech_prob < 0.6 and s.avg_logprob > -1.0]
+    return " ".join(good).strip()
 
 
 if __name__ == "__main__":
