@@ -1,8 +1,9 @@
 """Meeting overlay: live transcript and important points.
 
-Install:  pip install numpy soundcard faster-whisper PySide6
+Install:  pip install numpy soundcard faster-whisper PySide6 requests python-dotenv
 Run:      python main.py
 """
+import datetime
 import re
 import sys
 import queue
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
 from check_mic import SAMPLE_RATE, get_mic, peak_level
 from test_soundcard import get_meeting_audio
 from test_stt import load_model, transcribe
+from summarizer import (SummaryError, save_meeting, summarize,
+                        to_markdown, transcript_text)
 
 BLOCK_SECONDS = 0.25
 SILENCE_LEVEL = 0.01       # raise to 0.02 in a noisy room
@@ -124,6 +127,9 @@ class Worker(QObject):
 
 
 class Overlay(QWidget):
+    summary_done = Signal(str, str)     # summary text, saved file path
+    summary_failed = Signal(str, str)   # error message, saved file path
+
     def __init__(self):
         super().__init__()
         self.setWindowFlags(
@@ -134,11 +140,14 @@ class Overlay(QWidget):
 
         self.recording = False
         self._drag_pos = None
+        self.lines = []          # (time, speaker, text) for saving and summarizing
 
         self.worker = Worker()
         self.worker.text_ready.connect(self.add_text)
         self.worker.status.connect(self.set_status)
         self.worker.finished.connect(self.on_finished)
+        self.summary_done.connect(self.on_summary_done)
+        self.summary_failed.connect(self.on_summary_failed)
 
         self._build_ui()
 
@@ -216,6 +225,7 @@ class Overlay(QWidget):
         if self.recording:
             self.transcript.clear()
             self.actions.clear()
+            self.lines.clear()
             self.record_btn.setText("Stop recording")
             self.worker.start()
         else:
@@ -225,9 +235,41 @@ class Overlay(QWidget):
 
     def on_finished(self):
         self.recording = False
+        if self.lines:
+            self.record_btn.setText("Summarizing...")
+            self.record_btn.setEnabled(False)
+            self.set_status("Summarizing")
+            threading.Thread(target=self._summarize_job,
+                             args=(list(self.lines),), daemon=True).start()
+        else:
+            self._ready()
+
+    def _ready(self):
         self.record_btn.setText("Start recording")
         self.record_btn.setEnabled(True)
         self.set_status("Idle")
+
+    def _summarize_job(self, lines):
+        """Runs in a background thread so the window never freezes."""
+        started = lines[0][0]
+        path = save_meeting(lines, started=started)   # save the transcript first
+        try:
+            text = to_markdown(summarize(transcript_text(lines)))
+            save_meeting(lines, summary_md=text, started=started, path=path)
+            self.summary_done.emit(text, str(path))
+        except SummaryError as e:
+            self.summary_failed.emit(str(e), str(path))
+        except Exception as e:
+            self.summary_failed.emit(f"Unexpected error: {e}", str(path))
+
+    def on_summary_done(self, text, path):
+        self.actions.setMarkdown(text)
+        self.transcript.append(f"\nSaved to {path}")
+        self._ready()
+
+    def on_summary_failed(self, error, path):
+        self.transcript.append(f"\nSummary failed: {error}\nTranscript saved to {path}")
+        self._ready()
 
     def set_status(self, text):
         color = "#ef4444" if text == "Recording" else "#9ca3af"
@@ -235,7 +277,10 @@ class Overlay(QWidget):
         self.status.setStyleSheet(f"color: {color}; font-weight: bold;")
 
     def add_text(self, speaker, text):
-        self.transcript.append(f"{speaker}: {text}")
+        now = datetime.datetime.now()
+        if speaker != "Error":
+            self.lines.append((now, speaker, text))
+        self.transcript.append(f"[{now:%H:%M:%S}] {speaker}: {text}")
         if speaker != "Error":
             for point in important_points(text):
                 self.actions.append(f"• {speaker}: {point}")
