@@ -136,7 +136,7 @@ class Overlay(QWidget):
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setFixedSize(360, 440)
+        self.setFixedSize(400, 640)
 
         self.recording = False
         self._drag_pos = None
@@ -208,12 +208,12 @@ class Overlay(QWidget):
         self.transcript = QTextEdit()
         self.transcript.setReadOnly(True)
         self.transcript.setPlaceholderText("Transcript will appear here...")
-        layout.addWidget(self.transcript, stretch=2)
+        layout.addWidget(self.transcript, stretch=1)
 
         layout.addWidget(QLabel("Important points"))
         self.actions = QTextEdit()
         self.actions.setReadOnly(True)
-        self.actions.setPlaceholderText("Key points will appear here...")
+        self.actions.setPlaceholderText("The summary appears here after you stop recording...")
         layout.addWidget(self.actions, stretch=1)
 
         self.record_btn = QPushButton("Start recording")
@@ -269,6 +269,7 @@ class Overlay(QWidget):
 
     def on_summary_failed(self, error, path):
         self.transcript.append(f"\nSummary failed: {error}\nTranscript saved to {path}")
+        self.actions.setPlainText(f"Summary failed:\n{error}")
         self._ready()
 
     def set_status(self, text):
@@ -281,9 +282,6 @@ class Overlay(QWidget):
         if speaker != "Error":
             self.lines.append((now, speaker, text))
         self.transcript.append(f"[{now:%H:%M:%S}] {speaker}: {text}")
-        if speaker != "Error":
-            for point in important_points(text):
-                self.actions.append(f"• {speaker}: {point}")
 
     def closeEvent(self, event):
         self.worker.stop()
