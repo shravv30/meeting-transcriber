@@ -23,7 +23,7 @@ from summarizer import (SummaryError, save_meeting, summarize,
                         to_markdown, transcript_text)
 
 BLOCK_SECONDS = 0.25
-SILENCE_LEVEL = 0.01       # raise to 0.02 in a noisy room
+SILENCE_LEVEL = 0.02       # raise to 0.02 in a noisy room
 PAUSE_SECONDS = 0.8        # this much quiet = end of a sentence
 MAX_PHRASE_SECONDS = 15
 
